@@ -1,0 +1,20 @@
+{
+  "rows": 10,
+  "cols": 10,
+  "smelter_size": 2,
+  "conveyor": "basic",
+  "ticks": 2000,
+  "pop": 40,
+  "gens": 20,
+  "workers": 8,
+  "seed": 3,
+  "cx": 0.7,
+  "pm": 0.9,
+  "shift": 0.3,
+  "sand_src": 1,
+  "coal_src": 1,
+  "sinks": 1,
+  "max_seed_smelters": 6,
+  "seed_tap_prob": 0.5,
+  "timestamp": "2026-12-14 22:53:55"
+}

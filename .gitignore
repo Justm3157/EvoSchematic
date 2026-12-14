@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+out/
+*.exe
+*.pptx
+ALGORITHMS_COMPARISON_SPEC.md
+PPT_COMPARISON_UPDATE_PROMPT.md
+.DS_Store
+Thumbs.db
