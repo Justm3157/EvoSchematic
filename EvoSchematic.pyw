@@ -1,5 +1,6 @@
 """EvoSchematic Desktop UI (.pyw / .exe) — Run evolution and inspect blueprints without terminal."""
 import base64
+import csv
 import json
 import multiprocessing as mp
 import os
@@ -53,8 +54,10 @@ GEN_RE = re.compile(
 )
 # MAP-Elites per-batch log line (run_map_elites.py)
 ME_RE = re.compile(r"eval\s+(\d+)\s*\|\s*archive\s+(\d+)\s*\|\s*best out\s+(\d+)\s*\|\s*(\d+)s")
+# Benchmark per-run start line (benchmark.py)
+BENCH_START_RE = re.compile(r"^\[(.+?)\]\s+(\S+)\s+seed=(\d+)")
 
-ALGO_TITLES = {"nsga2": "NSGA-II", "map_elites": "MAP-Elites"}
+ALGO_TITLES = {"nsga2": "NSGA-II", "map_elites": "MAP-Elites", "benchmark": "Benchmark"}
 
 
 def foot_origin(r, c, smelter_size):
@@ -538,6 +541,425 @@ def launch_gui(smoke_test=False):
             self.log_text.see("end")
             self.log_text.configure(state="disabled")
 
+    class BenchmarkPanel(ttk.Frame):
+        """Run benchmark.py (NSGA-II vs MAP-Elites) and show the summary table."""
+
+        def __init__(self, master, app):
+            super().__init__(master, padding=10)
+            self.app = app
+            self.algorithm = "benchmark"
+            self.proc = None
+            self.stop_requested = False
+            self.log_queue = queue.Queue()
+            self.total_runs = 1
+            self.runs_started = 0
+            self.last_out = None
+            self.vars = {
+                k: tk.StringVar(value=v)
+                for k, v in {
+                    "workers": str(os.cpu_count() or 1),
+                    "pop": "40",
+                    "gens": "20",
+                    "seeds": "0 1 2 3",
+                    "conveyors": "basic titanium",
+                    "rows": "10",
+                    "cols": "10",
+                    "sand_src": "1",
+                    "coal_src": "1",
+                    "sinks": "1",
+                    "smelter_size": "2",
+                    "ticks": "2000",
+                    "out": "bench",
+                }.items()
+            }
+            self.algo_vars = {
+                "nsga2": tk.BooleanVar(value=True),
+                "map_elites": tk.BooleanVar(value=True),
+            }
+            self._build()
+            self.after(100, self._poll_queue)
+
+        def _build(self):
+            self.columnconfigure(0, weight=0)
+            self.columnconfigure(1, weight=1)
+            self.rowconfigure(0, weight=1)
+
+            left = ttk.Frame(self)
+            left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+
+            grp1 = ttk.LabelFrame(left, text="Benchmark Scope", style="Section.TLabelframe", padding=10)
+            grp1.pack(fill="x", pady=(0, 8))
+            self._add_field(grp1, 0, 0, "Workers", "workers", "Parallel worker processes")
+            self._add_field(grp1, 0, 2, "Population", "pop", "Population / batch size")
+            self._add_field(grp1, 1, 0, "Generations", "gens", "Budget = pop x (gens + 1)")
+            ttk.Label(grp1, text="Seeds", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 6))
+            ttk.Entry(grp1, textvariable=self.vars["seeds"], width=20).grid(row=2, column=1, columnspan=3, sticky="ew", pady=4)
+            ttk.Label(grp1, text="Conveyors", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 6))
+            ttk.Entry(grp1, textvariable=self.vars["conveyors"], width=20).grid(row=3, column=1, columnspan=3, sticky="ew", pady=4)
+            ttk.Label(grp1, text="space-separated: basic titanium armored plastanium", style="Card.TLabel", font=("Segoe UI", 8)).grid(row=4, column=0, columnspan=4, sticky="w")
+
+            grp_alg = ttk.LabelFrame(left, text="Algorithms", style="Section.TLabelframe", padding=10)
+            grp_alg.pack(fill="x", pady=(0, 8))
+            for key, label in (("nsga2", "NSGA-II"), ("map_elites", "MAP-Elites")):
+                tk.Checkbutton(
+                    grp_alg, text=label, variable=self.algo_vars[key],
+                    bg=self.app.colors["card"], fg=self.app.colors["fg"],
+                    selectcolor=self.app.colors["input_bg"],
+                    activebackground=self.app.colors["card"], activeforeground=self.app.colors["fg"],
+                ).pack(side="left", padx=(0, 18))
+
+            grp2 = ttk.LabelFrame(left, text="Grid & Factory", style="Section.TLabelframe", padding=10)
+            grp2.pack(fill="x", pady=(0, 8))
+            self._add_field(grp2, 0, 0, "Grid Rows", "rows")
+            self._add_field(grp2, 0, 2, "Grid Cols", "cols")
+            self._add_field(grp2, 1, 0, "Smelter Size", "smelter_size")
+            self._add_field(grp2, 1, 2, "Sim Ticks", "ticks")
+            self._add_field(grp2, 2, 0, "Sand Sources", "sand_src")
+            self._add_field(grp2, 2, 2, "Coal Sources", "coal_src")
+            self._add_field(grp2, 3, 0, "Void Sinks", "sinks")
+
+            ttk.Label(left, text="Output Folder", style="Card.TLabel").pack(anchor="w", pady=(4, 0))
+            out_row = ttk.Frame(left)
+            out_row.pack(fill="x", pady=(2, 8))
+            out_row.columnconfigure(0, weight=1)
+            ttk.Entry(out_row, textvariable=self.vars["out"], width=22).grid(row=0, column=0, sticky="ew")
+            ttk.Button(out_row, text="Browse", command=self._browse_out).grid(row=0, column=1, padx=(6, 0))
+
+            btns = ttk.Frame(left)
+            btns.pack(fill="x", pady=(2, 0))
+            self.btn_run = ttk.Button(btns, text="▶  Run Benchmark", style="Primary.TButton", command=self.start_run)
+            self.btn_run.pack(side="left", fill="x", expand=True)
+            self.btn_stop = ttk.Button(btns, text="■  Stop", style="Danger.TButton", command=self.stop_run, state="disabled")
+            self.btn_stop.pack(side="left", padx=(8, 0))
+            self.btn_reset = ttk.Button(btns, text="Reset", command=self.reset_defaults)
+            self.btn_reset.pack(side="left", padx=(8, 0))
+
+            right = ttk.Frame(self)
+            right.grid(row=0, column=1, sticky="nsew")
+            right.rowconfigure(1, weight=1)
+            right.rowconfigure(2, weight=1)
+            right.columnconfigure(0, weight=1)
+
+            prog_card = ttk.LabelFrame(right, text="Benchmark Progress", style="Section.TLabelframe", padding=12)
+            prog_card.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+            prog_card.columnconfigure(0, weight=1)
+            self.prog_text_var = tk.StringVar(value="Ready to run. Configure the benchmark on the left and click Run Benchmark.")
+            ttk.Label(prog_card, textvariable=self.prog_text_var, style="Card.TLabel").grid(row=0, column=0, sticky="w")
+            self.progress_bar = ttk.Progressbar(prog_card, mode="determinate", maximum=1)
+            self.progress_bar.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+
+            res_card = ttk.LabelFrame(right, text="Summary (summary.csv)", style="Section.TLabelframe", padding=8)
+            res_card.grid(row=1, column=0, sticky="nsew", pady=(0, 8))
+            res_card.rowconfigure(0, weight=1)
+            res_card.columnconfigure(0, weight=1)
+            cols = ("scenario", "algorithm", "seed", "hv", "best_out", "front", "elapsed")
+            self.res_tree = ttk.Treeview(res_card, columns=cols, show="headings", selectmode="browse")
+            for cid, cname, w in [
+                ("scenario", "Scenario", 140),
+                ("algorithm", "Algorithm", 95),
+                ("seed", "Seed", 50),
+                ("hv", "HV", 80),
+                ("best_out", "Best Out", 75),
+                ("front", "Front", 60),
+                ("elapsed", "Time (s)", 75),
+            ]:
+                self.res_tree.heading(cid, text=cname)
+                self.res_tree.column(cid, width=w, anchor="center" if cid not in ("scenario", "algorithm") else "w")
+            self.res_tree.grid(row=0, column=0, sticky="nsew")
+            res_sb = ttk.Scrollbar(res_card, orient="vertical", command=self.res_tree.yview)
+            res_sb.grid(row=0, column=1, sticky="ns")
+            self.res_tree.configure(yscrollcommand=res_sb.set)
+
+            log_card = ttk.LabelFrame(right, text="Live Log", style="Section.TLabelframe", padding=8)
+            log_card.grid(row=2, column=0, sticky="nsew")
+            log_card.rowconfigure(0, weight=1)
+            log_card.columnconfigure(0, weight=1)
+            self.log_text = tk.Text(
+                log_card, bg=self.app.colors["input_bg"], fg="#cbd5e1", insertbackground=self.app.colors["fg"],
+                font=("Consolas", 9), wrap="word", relief="flat", state="disabled", padx=8, pady=8
+            )
+            self.log_text.grid(row=0, column=0, sticky="nsew")
+            log_sb = ttk.Scrollbar(log_card, orient="vertical", command=self.log_text.yview)
+            log_sb.grid(row=0, column=1, sticky="ns")
+            self.log_text.configure(yscrollcommand=log_sb.set)
+
+        def _add_field(self, parent, row, col, label, key, hint=""):
+            ttk.Label(parent, text=label, style="Card.TLabel").grid(row=row, column=col, sticky="w", pady=4, padx=(0, 6))
+            ent = ttk.Entry(parent, textvariable=self.vars[key], width=14)
+            ent.grid(row=row, column=col + 1, sticky="ew", pady=4, padx=(0, 12 if col == 0 else 0))
+            if hint:
+                ent.bind("<FocusIn>", lambda _e, h=hint, l=label: self._hint(f"{l}: {h}"))
+
+        def _hint(self, text):
+            if self.proc is None:
+                self.prog_text_var.set(text)
+
+        def _browse_out(self):
+            d = filedialog.askdirectory(initialdir=APP_DIR, title="Select Benchmark Output Folder")
+            if d:
+                self.vars["out"].set(d)
+
+        def reset_defaults(self):
+            self.vars["pop"].set("40")
+            self.vars["gens"].set("20")
+            self.vars["seeds"].set("0 1 2 3")
+            self.vars["conveyors"].set("basic titanium")
+            self.vars["rows"].set("10")
+            self.vars["cols"].set("10")
+            self.vars["sand_src"].set("1")
+            self.vars["coal_src"].set("1")
+            self.vars["sinks"].set("1")
+            self.vars["smelter_size"].set("2")
+            self.vars["ticks"].set("2000")
+            self.vars["out"].set("bench")
+            self.vars["workers"].set(str(os.cpu_count() or 1))
+            self.algo_vars["nsga2"].set(True)
+            self.algo_vars["map_elites"].set(True)
+            self.prog_text_var.set("Defaults restored.")
+
+        def _validate_params(self):
+            def get_int(k, lo, hi=None):
+                try:
+                    v = int(self.vars[k].get().strip())
+                except ValueError:
+                    raise ValueError(f"{k} must be an integer.")
+                if v < lo or (hi is not None and v > hi):
+                    raise ValueError(f"{k} must be between {lo} and {hi if hi is not None else '∞'}.")
+                return v
+
+            def get_list(k, cast, lo=None, hi=None):
+                raw = self.vars[k].get().replace(",", " ").split()
+                if not raw:
+                    raise ValueError(f"{k} cannot be empty.")
+                out = []
+                for tok in raw:
+                    try:
+                        v = cast(tok)
+                    except ValueError:
+                        raise ValueError(f"{k}: '{tok}' is not a valid value.")
+                    if lo is not None and (v < lo or (hi is not None and v > hi)):
+                        raise ValueError(f"{k}: '{tok}' must be between {lo} and {hi}.")
+                    out.append(v)
+                return out
+
+            workers = get_int("workers", 1, 128)
+            pop = get_int("pop", 4, 5000)
+            gens = get_int("gens", 1, 10000)
+            seeds = get_list("seeds", int, -999999999, 999999999)
+            conveyors = get_list("conveyors", str)
+            for c in conveyors:
+                if c not in CONVEYOR_COLORS:
+                    raise ValueError(f"Invalid conveyor type: {c}")
+            algorithms = [a for a in ("nsga2", "map_elites") if self.algo_vars[a].get()]
+            if not algorithms:
+                raise ValueError("Select at least one algorithm.")
+            rows = get_int("rows", 5, 60)
+            cols = get_int("cols", 5, 60)
+            smelter_size = get_int("smelter_size", 2, 5)
+            if rows < smelter_size + 2 or cols < smelter_size + 2:
+                raise ValueError(f"Grid ({rows}x{cols}) is too small for smelter size {smelter_size}.")
+            sand_src = get_int("sand_src", 1, max(1, rows // 2))
+            coal_src = get_int("coal_src", 1, max(1, rows - rows // 2))
+            sinks = get_int("sinks", 1, rows)
+            ticks = get_int("ticks", 100, 100000)
+            out = self.vars["out"].get().strip()
+            if not out:
+                raise ValueError("Output folder cannot be empty.")
+            out_abs = out if os.path.isabs(out) else os.path.join(APP_DIR, out)
+            return {
+                "workers": workers, "pop": pop, "gens": gens, "seeds": seeds, "conveyors": conveyors,
+                "algorithms": algorithms, "rows": rows, "cols": cols, "smelter_size": smelter_size,
+                "sand_src": sand_src, "coal_src": coal_src, "sinks": sinks, "ticks": ticks,
+                "out": out_abs, "out_display": out,
+            }
+
+        def start_run(self):
+            if self.proc is not None:
+                return
+            if self.app.active_panel is not None and self.app.active_panel is not self:
+                messagebox.showwarning(
+                    "Run in Progress",
+                    f"A {ALGO_TITLES[self.app.active_panel.algorithm]} run is already in progress. Stop it first.",
+                    parent=self,
+                )
+                return
+            try:
+                p = self._validate_params()
+            except ValueError as e:
+                messagebox.showerror("Invalid Parameters", str(e), parent=self)
+                return
+
+            self.total_runs = len(p["seeds"]) * len(p["conveyors"]) * len(p["algorithms"])
+            self.runs_started = 0
+            self.app.active_panel = self
+            self.stop_requested = False
+            self.last_out = p["out"]
+            self.progress_bar.configure(maximum=max(1, self.total_runs), value=0)
+            self.prog_text_var.set(
+                f"Starting benchmark: {self.total_runs} run(s), budget {p['pop'] * (p['gens'] + 1)} evals each..."
+            )
+            self.app._set_status("Running benchmark", "#f59e0b", "#11141a")
+            self.btn_run.configure(state="disabled")
+            self.btn_stop.configure(state="normal")
+            self._clear_log()
+            for iid in self.res_tree.get_children():
+                self.res_tree.delete(iid)
+
+            args = [
+                "--workers", str(p["workers"]),
+                "--pop", str(p["pop"]),
+                "--gens", str(p["gens"]),
+                "--seeds", *[str(s) for s in p["seeds"]],
+                "--conveyors", *p["conveyors"],
+                "--algorithms", *p["algorithms"],
+                "--rows", str(p["rows"]),
+                "--cols", str(p["cols"]),
+                "--sand-src", str(p["sand_src"]),
+                "--coal-src", str(p["coal_src"]),
+                "--sinks", str(p["sinks"]),
+                "--smelter-size", str(p["smelter_size"]),
+                "--ticks", str(p["ticks"]),
+                "--out", p["out"],
+            ]
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "--run-benchmark"] + args
+            else:
+                cmd = [sys.executable, "-u", os.path.join(APP_DIR, "benchmark.py")] + args
+
+            self._append_log(f"Running: {' '.join(cmd)}\n")
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            kwargs = {
+                "cwd": APP_DIR,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "bufsize": 1,
+                "env": env,
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+            try:
+                self.proc = subprocess.Popen(cmd, **kwargs)
+            except Exception as e:
+                self.proc = None
+                self.app.active_panel = None
+                self.app._set_status("Failed", "#7f1d1d", "#fecaca")
+                self.btn_run.configure(state="normal")
+                self.btn_stop.configure(state="disabled")
+                messagebox.showerror("Launch Failed", str(e), parent=self)
+                return
+
+            threading.Thread(target=self._reader_thread, args=(self.proc,), daemon=True).start()
+
+        def _reader_thread(self, proc):
+            try:
+                for line in proc.stdout:
+                    self.log_queue.put(("line", line))
+            except Exception as e:
+                self.log_queue.put(("line", f"[reader error] {e}\n"))
+            rc = proc.wait()
+            self.log_queue.put(("done", rc))
+
+        def _poll_queue(self):
+            try:
+                while True:
+                    kind, payload = self.log_queue.get_nowait()
+                    if kind == "line":
+                        self._append_log(payload)
+                        m = BENCH_START_RE.search(payload)
+                        if m:
+                            scenario, algo, seed = m.groups()
+                            self.runs_started += 1
+                            self.progress_bar.configure(value=min(self.runs_started, self.total_runs))
+                            self.prog_text_var.set(
+                                f"Run {self.runs_started}/{self.total_runs}: {scenario} {algo} seed={seed}"
+                            )
+                            self.app._set_status(
+                                f"Benchmark {self.runs_started}/{self.total_runs}", "#f59e0b", "#11141a"
+                            )
+                    elif kind == "done":
+                        self._on_run_finished(payload)
+            except queue.Empty:
+                pass
+            try:
+                self.after(100, self._poll_queue)
+            except tk.TclError:
+                pass
+
+        def _on_run_finished(self, rc):
+            self.proc = None
+            self.app.active_panel = None
+            self.btn_run.configure(state="normal")
+            self.btn_stop.configure(state="disabled")
+            if self.stop_requested:
+                self.app._set_status("Stopped", "#475569", "#e2e8f0")
+                self.prog_text_var.set("Benchmark stopped by user.")
+                self._append_log("\n--- Benchmark stopped by user ---\n")
+            elif rc == 0:
+                self.progress_bar.configure(value=self.total_runs)
+                self.app._set_status("Completed", "#065f46", "#a7f3d0")
+                self.prog_text_var.set(f"Done! Summary saved in {self.last_out}")
+                self._load_summary(self.last_out)
+            else:
+                self.app._set_status(f"Failed ({rc})", "#7f1d1d", "#fecaca")
+                self.prog_text_var.set(f"Benchmark exited with code {rc}. Check the log below.")
+
+        def _load_summary(self, out_dir):
+            for iid in self.res_tree.get_children():
+                self.res_tree.delete(iid)
+            path = os.path.join(out_dir, "summary.csv")
+            if not os.path.isfile(path):
+                return
+            try:
+                with open(path, "r", encoding="utf-8", newline="") as f:
+                    for row in csv.DictReader(f):
+                        try:
+                            hv = f"{float(row.get('hv', 0)):.4f}"
+                        except ValueError:
+                            hv = row.get("hv", "")
+                        try:
+                            elapsed = f"{float(row.get('elapsed_s', 0)):.2f}"
+                        except ValueError:
+                            elapsed = row.get("elapsed_s", "")
+                        self.res_tree.insert("", "end", values=(
+                            row.get("scenario", ""), row.get("algorithm", ""), row.get("seed", ""),
+                            hv, row.get("best_out", ""), row.get("front", ""), elapsed,
+                        ))
+            except Exception as e:
+                self._append_log(f"\n[summary load error] {e}\n")
+
+        def stop_run(self):
+            if self.proc is None:
+                return
+            self.stop_requested = True
+            self.btn_stop.configure(state="disabled")
+            self.prog_text_var.set("Stopping benchmark...")
+            try:
+                if sys.platform == "win32":
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                else:
+                    self.proc.terminate()
+            except Exception:
+                pass
+
+        def _clear_log(self):
+            self.log_text.configure(state="normal")
+            self.log_text.delete("1.0", "end")
+            self.log_text.configure(state="disabled")
+
+        def _append_log(self, s):
+            self.log_text.configure(state="normal")
+            self.log_text.insert("end", s)
+            self.log_text.see("end")
+            self.log_text.configure(state="disabled")
+
     class EvoSchematicApp(tk.Tk):
         def __init__(self):
             super().__init__()
@@ -638,16 +1060,20 @@ def launch_gui(smoke_test=False):
 
             self.tab_nsga = ttk.Frame(self.nb)
             self.tab_me = ttk.Frame(self.nb)
+            self.tab_bench = ttk.Frame(self.nb)
             self.tab_bp = ttk.Frame(self.nb, padding=10)
             self.nb.add(self.tab_nsga, text="  1. NSGA-II  ")
             self.nb.add(self.tab_me, text="  2. MAP-Elites  ")
-            self.nb.add(self.tab_bp, text="  3. Blueprints  ")
+            self.nb.add(self.tab_bench, text="  3. Benchmark  ")
+            self.nb.add(self.tab_bp, text="  4. Blueprints  ")
 
             self.nsga_panel = RunPanel(self.tab_nsga, self, "nsga2")
             self.nsga_panel.pack(fill="both", expand=True)
             self.me_panel = RunPanel(self.tab_me, self, "map_elites")
             self.me_panel.pack(fill="both", expand=True)
-            self.panels = [self.nsga_panel, self.me_panel]
+            self.bench_panel = BenchmarkPanel(self.tab_bench, self)
+            self.bench_panel.pack(fill="both", expand=True)
+            self.panels = [self.nsga_panel, self.me_panel, self.bench_panel]
 
             self._build_blueprints_tab()
 
@@ -1147,5 +1573,12 @@ if __name__ == "__main__":
         sys.argv = ["run_map_elites.py"] + me_argv
         import run_map_elites
         run_map_elites.main(me_argv)
+        sys.exit(0)
+    if "--run-benchmark" in sys.argv:
+        idx = sys.argv.index("--run-benchmark")
+        bench_argv = sys.argv[idx + 1:]
+        sys.argv = ["benchmark.py"] + bench_argv
+        import benchmark
+        benchmark.main(bench_argv)
         sys.exit(0)
     launch_gui(smoke_test="--smoke-test" in sys.argv)

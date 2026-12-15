@@ -9,7 +9,10 @@ points, min-max normalised with one shared reference point per scenario.
 """
 import argparse, csv, json, os, re, statistics as stats, subprocess, sys, time
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
 GEN_RE = re.compile(r"gen\s+(\d+)\s*\|.*?best out\s+(\d+)")
 EVAL_RE = re.compile(r"eval\s+(\d+)\s*\|\s*archive\s+\d+\s*\|\s*best out\s+(\d+)")
 REF = (1.1, 1.1, 1.1)
@@ -55,7 +58,11 @@ def _run_algo(algo, out_dir, cfg):
         script = "run_map_elites.py"
         args = ["--pop", str(cfg["pop"]), "--gens", str(cfg["gens"]),
                 "--budget", str(cfg["budget"])] + common
-    cmd = [sys.executable, "-u", os.path.join(APP_DIR, script)] + args
+    if getattr(sys, "frozen", False):
+        flag = "--run-ea" if algo == "nsga2" else "--run-me"
+        cmd = [sys.executable, flag] + args
+    else:
+        cmd = [sys.executable, "-u", os.path.join(APP_DIR, script)] + args
     t0 = time.time()
     proc = subprocess.run(cmd, cwd=APP_DIR, capture_output=True, text=True)
     wall_s = time.time() - t0

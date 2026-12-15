@@ -63,11 +63,13 @@ Run the desktop app:
 python EvoSchematic.pyw
 ```
 
-Or launch the packaged executable `evoschematic.exe`. The app has three tabs:
+Or launch the packaged executable `evoschematic.exe`. The app has four tabs:
 
 1. **NSGA-II** – configure and run the Pareto-based optimizer.
 2. **MAP-Elites** – configure and run the quality-diversity optimizer.
-3. **Blueprints** – browse the Pareto front of any run folder, inspect the grid, copy the
+3. **Benchmark** – run NSGA-II vs MAP-Elites at an equal evaluation budget across seeds and
+   scenarios, with a live log and a summary table loaded from `summary.csv`.
+4. **Blueprints** – browse the Pareto front of any run folder, inspect the grid, copy the
    Mindustry clipboard code, or save `.msch`/`.png` files.
 
 ### Command line
@@ -99,7 +101,7 @@ run_ea.py            NSGA-II driver
 run_map_elites.py    MAP-Elites driver
 benchmark.py         NSGA-II vs MAP-Elites equal-budget benchmark
 tests.py             sanity tests
-EvoSchematic.pyw     desktop GUI (NSGA-II + MAP-Elites + Blueprints tabs)
+EvoSchematic.pyw     desktop GUI (NSGA-II + MAP-Elites + Benchmark + Blueprints tabs)
 evoschematic.spec    PyInstaller build spec
 ```
 

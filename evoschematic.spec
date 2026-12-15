@@ -4,7 +4,7 @@ from PyInstaller.utils.hooks import copy_metadata
 
 datas = []
 binaries = []
-hiddenimports = ['run_ea', 'run_map_elites', 'config', 'compiler', 'simulator', 'fitness', 'operators', 'seeding', 'msch_io', 'preview']
+hiddenimports = ['run_ea', 'run_map_elites', 'benchmark', 'config', 'compiler', 'simulator', 'fitness', 'operators', 'seeding', 'msch_io', 'preview']
 datas += copy_metadata('moocore')
 datas += copy_metadata('numba')
 datas += copy_metadata('llvmlite')
